@@ -4424,7 +4424,7 @@ const ExpenseForm = {
       loc = S.locations;
     const replacementCandidates = await api("GET", "/expenses?awaitingReplacement=1");
     const replacementField = replacementCandidates.length
-      ? `<div class="field full"><label>Replacement for (optional)</label><select id="ef-replaces"><option value="">Not a replacement</option>${replacementCandidates.map((e) => `<option value="${esc(e.id)}" data-project="${esc(e.project_id)}">${esc(e.voucher_no)} · ${esc(e.details || "")} · ${money(e.amount)}</option>`).join("")}</select><small>Select the old voucher to close it from the active list after this voucher is submitted.</small></div>`
+      ? `<div class="field full"><label>Replacement for (optional)</label><select id="ef-replaces" onchange="ExpenseForm.selectReplacementProject()"><option value="">Not a replacement</option>${replacementCandidates.map((e) => `<option value="${esc(e.id)}" data-project="${esc(e.project_id)}">${esc(e.voucher_no)} · ${esc(e.details || "")} · ${money(e.amount)}</option>`).join("")}</select><small>Selecting an old voucher automatically switches the project to match it.</small></div>`
       : "";
     const opt = (arr, lab) =>
       arr
@@ -4517,9 +4517,12 @@ const ExpenseForm = {
     if (!select) return;
     if (select.selectedOptions[0]?.dataset.project && select.selectedOptions[0].dataset.project !== projectId)
       select.value = "";
-    [...select.options].forEach((option) => {
-      if (option.dataset.project) option.hidden = option.dataset.project !== projectId;
-    });
+  },
+
+  selectReplacementProject() {
+    const projectId = $("#ef-replaces")?.selectedOptions[0]?.dataset.project;
+    if (projectId) $("#ef-prj").value = projectId;
+    this.filterReplacementOptions();
   },
 
   removeFile(index) {
