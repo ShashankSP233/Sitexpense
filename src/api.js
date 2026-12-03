@@ -1064,14 +1064,19 @@ router.post("/expenses/:id/advance/:step", async (req, res) => {
       needReason: true,
     });
   const approvals = JSON.parse(e.approvals || "{}");
-  approvals[step.key] = { by: req.user.id, at: now() };
+  const autoApproveAtManager = req.params.step === "accounts" && req.user.role === "accounts";
+  const actionAt = now();
+  approvals[step.key] = { by: req.user.id, at: actionAt };
+  if (autoApproveAtManager)
+    approvals.approved = { by: req.user.id, at: actionAt };
+  const nextStatus = autoApproveAtManager ? "Approved" : step.to;
   // Atomic: re-check status in the same statement that changes it, so two
   // simultaneous requests can't both succeed against the same "from" state.
   const result = await db
     .prepare(
       "UPDATE expenses SET status=?,approvals=?,updated_at=? WHERE id=? AND status=?",
     )
-    .run(step.to, JSON.stringify(approvals), now(), e.id, step.from);
+    .run(nextStatus, JSON.stringify(approvals), actionAt, e.id, step.from);
   if (result.changes === 0) {
     return res.status(409).json({
       error:
@@ -1082,16 +1087,35 @@ router.post("/expenses/:id/advance/:step", async (req, res) => {
     e.id,
     req.user.id,
     step.label,
-    overdue ? "Delayed — reason: " + reason : "",
+    autoApproveAtManager
+      ? `Reviewed by ${req.user.name} at Account Checker level.${overdue ? " Delayed — reason: " + reason : ""}`
+      : overdue ? "Delayed — reason: " + reason : "",
   );
   await logAudit(
     req.user,
     step.label,
     "expense",
     e.voucher_no,
-    overdue ? "delay: " + reason : "",
+    autoApproveAtManager
+      ? `Account Checker review completed by Accounts Manager.${overdue ? " delay: " + reason : ""}`
+      : overdue ? "delay: " + reason : "",
   );
-  res.json({ ok: true, status: step.to });
+  if (autoApproveAtManager) {
+    await addHistory(
+      e.id,
+      req.user.id,
+      "Approved",
+      "Automatically approved at manager level because the Accounts Manager completed the Account Checker level.",
+    );
+    await logAudit(
+      req.user,
+      "Approved expense",
+      "expense",
+      e.voucher_no,
+      "Automatically approved at manager level after Account Checker review by the Accounts Manager.",
+    );
+  }
+  res.json({ ok: true, status: nextStatus, autoApproved: autoApproveAtManager });
 });
 
 router.post(

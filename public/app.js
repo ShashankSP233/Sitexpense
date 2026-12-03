@@ -4866,12 +4866,12 @@ const Detail = {
   },
   async advance(id, step, reason) {
     try {
-      await api(
+      const result = await api(
         "POST",
         `/expenses/${id}/advance/${step}`,
         reason ? { reason } : undefined,
       );
-      toast("Updated", "ok");
+      toast(result.autoApproved ? "Reviewed and approved" : "Updated", "ok");
       Modal.close();
       await buildNav();
       go(S.page);
