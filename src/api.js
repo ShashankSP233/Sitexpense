@@ -537,6 +537,15 @@ router.get("/expenses", async (req, res) => {
     filters.push("e.status = ?");
     params.push(req.query.status);
   }
+  if (req.query.rejectionType) {
+    filters.push("e.rejection_type = ?");
+    params.push(req.query.rejectionType);
+  }
+  if (req.query.awaitingReplacement === "1") {
+    filters.push("e.status = 'Rejected' AND e.rejection_type = 'correction' AND e.replaces_expense_id IS NULL AND NOT EXISTS (SELECT 1 FROM expenses replacement WHERE replacement.replaces_expense_id = e.id)");
+  } else if (req.query.includeSuperseded !== "1") {
+    filters.push("NOT (e.status = 'Rejected' AND e.rejection_type = 'correction' AND EXISTS (SELECT 1 FROM expenses replacement WHERE replacement.replaces_expense_id = e.id))");
+  }
   if (req.query.projectId) {
     filters.push("e.project_id = ?");
     params.push(req.query.projectId);
@@ -549,6 +558,8 @@ router.get("/expenses", async (req, res) => {
   const rows = await db
     .prepare(
       `SELECT e.*,
+        (SELECT replacement.voucher_no FROM expenses replacement WHERE replacement.replaces_expense_id=e.id LIMIT 1) AS replacement_voucher_no,
+        (SELECT original.voucher_no FROM expenses original WHERE original.id=e.replaces_expense_id LIMIT 1) AS replaces_voucher_no,
         (SELECT fr.request_no
          FROM fund_request_items fri
          JOIN fund_requests fr ON fr.id = fri.fund_request_id
@@ -711,6 +722,18 @@ router.post(
     if (!inScope(req.user, b.projectId))
       return res.status(403).json({ error: "Project not in your access" });
     const asDraft = b.asDraft === "true" || b.asDraft === true;
+    const replacesExpenseId = !asDraft ? String(b.replacesExpenseId || "").trim() : "";
+    let replacedExpense = null;
+    if (replacesExpenseId) {
+      replacedExpense = await db.prepare(
+        `SELECT * FROM expenses WHERE id=? AND status='Rejected'
+         AND rejection_type='correction' AND replaces_expense_id IS NULL`,
+      ).get(replacesExpenseId);
+      if (!replacedExpense)
+        return res.status(409).json({ error: "This voucher is no longer awaiting a replacement. Refresh and try again." });
+      if (replacedExpense.project_id !== b.projectId || !inScope(req.user, replacedExpense.project_id))
+        return res.status(403).json({ error: "The replacement must be for the same project, within your access." });
+    }
 
     // P14 -- site/checker cannot enter expenses dated more than 7 days ago
     if (["site", "checker"].includes(req.user.role)) {
@@ -764,6 +787,13 @@ router.post(
       await db
         .prepare("SELECT pg_advisory_xact_lock(hashtext(?))")
         .get(normBill(billNo));
+      if (replacesExpenseId) {
+        const stillAwaiting = await db.prepare(
+          `SELECT id FROM expenses WHERE id=? AND status='Rejected'
+           AND rejection_type='correction' AND replaces_expense_id IS NULL FOR UPDATE`,
+        ).get(replacesExpenseId);
+        if (!stillAwaiting) return;
+      }
       duplicateBill = await findBillNoDuplicate(billNo);
       if (duplicateBill) return;
 
@@ -772,9 +802,9 @@ router.post(
       await db
         .prepare(
           `INSERT INTO expenses
-      (id,voucher_no,date,amount,category_id,details,project_id,location_id,expense_done_by,
+      (id,voucher_no,date,amount,category_id,details,project_id,location_id,expense_done_by,replaces_expense_id,
       bill_received,bill_no,payment_status,remark,status,approvals,created_by,created_at,updated_at,submitted_at,paid)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           id,
@@ -786,6 +816,7 @@ router.post(
           b.projectId,
           locationId,
           b.expenseDoneBy || req.user.name,
+          replacesExpenseId || null,
           billReceived,
           billNo,
           "Pending",
@@ -846,6 +877,10 @@ router.post(
         voucher,
         "₹" + toRupees(amountPaise),
       );
+      if (replacesExpenseId) {
+        await addHistory(replacesExpenseId, req.user.id, "Replacement submitted", `Replaced by ${voucher}`);
+        await logAudit(req.user, "Submitted replacement expense", "expense", voucher, `Replaces ${replacedExpense.voucher_no}`);
+      }
     });
     if (duplicateBill)
       return res.status(409).json({
@@ -853,6 +888,8 @@ router.post(
         duplicateBill: true,
         match: duplicateBill.voucher_no,
       });
+    if (replacesExpenseId && !voucher)
+      return res.status(409).json({ error: "This voucher was already replaced. Refresh and try again." });
     res.json({ id, voucherNo: voucher });
   },
 );
@@ -1027,14 +1064,19 @@ router.post("/expenses/:id/advance/:step", async (req, res) => {
       needReason: true,
     });
   const approvals = JSON.parse(e.approvals || "{}");
-  approvals[step.key] = { by: req.user.id, at: now() };
+  const autoApproveAtManager = req.params.step === "accounts" && req.user.role === "accounts";
+  const actionAt = now();
+  approvals[step.key] = { by: req.user.id, at: actionAt };
+  if (autoApproveAtManager)
+    approvals.approved = { by: req.user.id, at: actionAt };
+  const nextStatus = autoApproveAtManager ? "Approved" : step.to;
   // Atomic: re-check status in the same statement that changes it, so two
   // simultaneous requests can't both succeed against the same "from" state.
   const result = await db
     .prepare(
       "UPDATE expenses SET status=?,approvals=?,updated_at=? WHERE id=? AND status=?",
     )
-    .run(step.to, JSON.stringify(approvals), now(), e.id, step.from);
+    .run(nextStatus, JSON.stringify(approvals), actionAt, e.id, step.from);
   if (result.changes === 0) {
     return res.status(409).json({
       error:
@@ -1045,16 +1087,35 @@ router.post("/expenses/:id/advance/:step", async (req, res) => {
     e.id,
     req.user.id,
     step.label,
-    overdue ? "Delayed — reason: " + reason : "",
+    autoApproveAtManager
+      ? `Reviewed by ${req.user.name} at Account Checker level.${overdue ? " Delayed — reason: " + reason : ""}`
+      : overdue ? "Delayed — reason: " + reason : "",
   );
   await logAudit(
     req.user,
     step.label,
     "expense",
     e.voucher_no,
-    overdue ? "delay: " + reason : "",
+    autoApproveAtManager
+      ? `Account Checker review completed by Accounts Manager.${overdue ? " delay: " + reason : ""}`
+      : overdue ? "delay: " + reason : "",
   );
-  res.json({ ok: true, status: step.to });
+  if (autoApproveAtManager) {
+    await addHistory(
+      e.id,
+      req.user.id,
+      "Approved",
+      "Automatically approved at manager level because the Accounts Manager completed the Account Checker level.",
+    );
+    await logAudit(
+      req.user,
+      "Approved expense",
+      "expense",
+      e.voucher_no,
+      "Automatically approved at manager level after Account Checker review by the Accounts Manager.",
+    );
+  }
+  res.json({ ok: true, status: nextStatus, autoApproved: autoApproveAtManager });
 });
 
 router.post(
@@ -1085,21 +1146,43 @@ router.post(
     )
       return res.status(409).json({ error: "Cannot reject at this stage" });
     const reason = (req.body.reason || "").trim();
+    const rejectionType = String(req.body.rejectionType || "");
+    if (!["correction", "contested"].includes(rejectionType))
+      return res.status(400).json({ error: "Choose whether a replacement will be made or the expense is in contention." });
     if (!reason) return res.status(400).json({ error: "Reason required" });
     await db
-      .prepare("UPDATE expenses SET status=?,updated_at=? WHERE id=?")
-      .run("Rejected", now(), e.id);
-    await addHistory(e.id, req.user.id, "Rejected", reason);
+      .prepare("UPDATE expenses SET status=?,rejection_type=?,updated_at=? WHERE id=?")
+      .run("Rejected", rejectionType, now(), e.id);
+    await addHistory(e.id, req.user.id, "Rejected", `${rejectionType === "correction" ? "Correction and replacement expected" : "Expense in contention"}: ${reason}`);
     await logAudit(
       req.user,
       "Rejected expense",
       "expense",
       e.voucher_no,
-      reason,
+      `${rejectionType}: ${reason}`,
     );
     res.json({ ok: true });
   },
 );
+
+router.patch("/expenses/:id/rejection-classification", requireRole("admin"), async (req, res) => {
+  const e = await db.prepare("SELECT * FROM expenses WHERE id=?").get(req.params.id);
+  if (!e) return res.status(404).json({ error: "Not found" });
+  if (e.status !== "Rejected")
+    return res.status(409).json({ error: "Only rejected vouchers can be reclassified." });
+  const requestedType = String(req.body.rejectionType || "");
+  if (!["contested", "correction", "unclassified"].includes(requestedType))
+    return res.status(400).json({ error: "Choose a valid rejection classification." });
+  const reason = String(req.body.reason || "").trim();
+  if (!reason) return res.status(400).json({ error: "Enter why the classification is changing." });
+  const rejectionType = requestedType === "unclassified" ? null : requestedType;
+  const label = (type) => type === "contested" ? "In contention" : type === "correction" ? "Correction and replacement expected" : "Needs classification";
+  await db.prepare("UPDATE expenses SET rejection_type=?,updated_at=? WHERE id=?")
+    .run(rejectionType, now(), e.id);
+  await addHistory(e.id, req.user.id, "Changed rejection classification", `${label(e.rejection_type)} → ${label(rejectionType)}. ${reason}`);
+  await logAudit(req.user, "Changed rejection classification", "expense", e.voucher_no, `${label(e.rejection_type)} → ${label(rejectionType)}. ${reason}`);
+  res.json({ ok: true, rejectionType });
+});
 
 router.post(
   "/expenses/:id/query",
@@ -2863,12 +2946,15 @@ router.get("/analytics", requireRole("accounts", "admin"), async (req, res) => {
     .prepare("SELECT COALESCE(SUM(amount),0) v FROM expenses WHERE status='Paid'")
     .get();
   const paid = toRupees(paidRow.v);
+  const genuineRejectedRow = await db
+    .prepare("SELECT COALESCE(SUM(amount),0) v FROM expenses WHERE status='Rejected' AND rejection_type='contested'")
+    .get();
   const totals = {
     total,
     approved,
     paid,
     pending: total - approved - paid,
-    rejected: st("Rejected"),
+    rejected: toRupees(genuineRejectedRow.v),
   };
   const todayUtc = new Date();
   const monthKeys = Array.from({ length: 6 }, (_, index) =>

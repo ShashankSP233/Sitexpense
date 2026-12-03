@@ -578,7 +578,9 @@ function expenseTable(rows, opts) {
         e.status === "Query" && e.activeQuery?.hasReply
           ? `<div class="muted" style="margin-top:4px"><b>Reply:</b> ${esc((e.activeQuery.replyText || "").slice(0, 100))}${(e.activeQuery.replyText || "").length > 100 ? "…" : ""}</div>`
           : "";
-      return `<tr class="click" onclick="Detail.open('${e.id}')"><td class="mono">${esc(e.voucher_no)}</td><td>${fmtDate(e.date)}</td><td>${esc((e.details || "").slice(0, 42))}${(e.details || "").length > 42 ? "…" : ""} ${e.evidenceCount ? `<span class="tag">📎${e.evidenceCount}</span>` : ""}${e.paid ? ' <span class="tag">💰 Paid</span>' : ""} ${e.status === "Query" && e.activeQuery?.hasReply ? '<span class="tag" style="color:var(--green)">↩ Reply received</span>' : ""} ${previousDelayBadge(e)} ${overallSlaBadge(e)} ${slaBadge(e)}${queryPreview}${replyPreview}</td><td><span class="tag">${esc(e.categoryName)}</span></td><td>${esc(e.projectCode)}</td><td class="num">${money(e.amount)}</td><td>${pill(e.status)}</td>${showReviewActions ? `<td>${e.status === "Accounts Reviewed" ? `<div class="queue-actions" onclick="event.stopPropagation()"><button class="btn btn-primary btn-sm" style="background:var(--green)" onclick="Detail.advance('${e.id}','approve')">Accept</button><button class="btn btn-ghost btn-sm" style="color:var(--red)" onclick="Detail.reject('${e.id}')">Reject</button><button class="btn btn-ghost btn-sm" onclick="Detail.raiseQuery('${e.id}')">Query</button></div>` : ""}</td>` : ""}</tr>`;
+      const rejectionTag = e.status === "Rejected" ? `<span class="tag">${e.rejection_type === "correction" ? (e.replacement_voucher_no ? `Replaced by ${esc(e.replacement_voucher_no)}` : "Awaiting replacement") : e.rejection_type === "contested" ? "In contention" : "Needs classification"}</span>` : "";
+      const replacementTag = e.replaces_voucher_no ? `<span class="tag">Replacement for ${esc(e.replaces_voucher_no)}</span>` : "";
+      return `<tr class="click" onclick="Detail.open('${e.id}')"><td class="mono">${esc(e.voucher_no)}</td><td>${fmtDate(e.date)}</td><td>${esc((e.details || "").slice(0, 42))}${(e.details || "").length > 42 ? "…" : ""} ${e.evidenceCount ? `<span class="tag">📎${e.evidenceCount}</span>` : ""}${e.paid ? ' <span class="tag">💰 Paid</span>' : ""} ${e.status === "Query" && e.activeQuery?.hasReply ? '<span class="tag" style="color:var(--green)">↩ Reply received</span>' : ""} ${previousDelayBadge(e)} ${overallSlaBadge(e)} ${slaBadge(e)}${replacementTag}${queryPreview}${replyPreview}</td><td><span class="tag">${esc(e.categoryName)}</span></td><td>${esc(e.projectCode)}</td><td class="num">${money(e.amount)}</td><td>${pill(e.status)} ${rejectionTag}</td>${showReviewActions ? `<td>${e.status === "Accounts Reviewed" ? `<div class="queue-actions" onclick="event.stopPropagation()"><button class="btn btn-primary btn-sm" style="background:var(--green)" onclick="Detail.advance('${e.id}','approve')">Accept</button><button class="btn btn-ghost btn-sm" style="color:var(--red)" onclick="Detail.reject('${e.id}')">Reject</button><button class="btn btn-ghost btn-sm" onclick="Detail.raiseQuery('${e.id}')">Query</button></div>` : ""}</td>` : ""}</tr>`;
     })
     .join("")}</tbody></table></div>`;
 }
@@ -593,7 +595,8 @@ Views.dashboard = async function () {
       ? api("GET", "/fund-requests")
       : Promise.resolve([]),
   ]);
-  const total = ex.reduce((s, e) => s + (+e.amount || 0), 0);
+  const spendable = ex.filter((e) => e.status !== "Rejected");
+  const total = spendable.reduce((s, e) => s + (+e.amount || 0), 0);
   const totalApproved = fundRequests
     .filter(
       (r) =>
@@ -637,7 +640,7 @@ Views.dashboard = async function () {
         : `${money(spent)} spent`;
   $("#content").innerHTML = `
     <div class="grid stat-row" style="margin-bottom:20px">
-      <div class="stat accent"><div class="lab">Total Expenses</div><div class="val">${money(total)}</div><div class="sub2">${ex.length} vouchers</div></div>
+      <div class="stat accent"><div class="lab">Total Expenses</div><div class="val">${money(total)}</div><div class="sub2">${spendable.length} active vouchers</div></div>
       <div class="stat green"><div class="lab">${role === "accounts" ? "Total Approved" : "Funds Received"}</div><div class="val">${money(role === "accounts" ? totalApproved : given)}</div><div class="sub2">${role === "accounts" ? "printed or completed" : recvLbl}</div></div>
       ${role === "accounts" ? `<div class="stat accent"><div class="lab">Total Paid</div><div class="val">${money(totalPaid)}</div><div class="sub2">completed fund requests</div></div>` : ""}
       <div class="stat blue"><div class="lab">Balance In Hand</div><div class="val" style="color:${balance >= 0 ? "var(--green)" : "var(--red)"}">${money(balance)}</div><div class="sub2">${balSub}</div></div>
@@ -734,7 +737,7 @@ Views.analytics = async function (period) {
     { label: "Approved", value: t.approved, color: "#22a06b" },
     { label: "Paid", value: t.paid, color: "#0ea5e9" },
     { label: "Pending", value: t.pending, color: "#e0a400" },
-    { label: "Rejected", value: t.rejected, color: "#e5484d" },
+    { label: "In contention", value: t.rejected, color: "#e5484d" },
   ];
   const catRows = d.byCategory.map((c) => ({
     label: c.name,
@@ -3822,6 +3825,7 @@ Views.expenses = async function () {
   $("#content").innerHTML = `
     <div class="toolbar card card-pad" style="padding:12px 14px">
       <input id="fx-q" placeholder="Search details / voucher…" oninput="Views._filterExp()">
+      <select id="fx-rejection" onchange="Views._filterExp()"><option value="active">Active vouchers</option><option value="contested">In contention</option><option value="awaiting">Awaiting replacement</option><option value="unclassified">Needs classification</option><option value="superseded">Replaced vouchers</option><option value="all">All vouchers</option></select>
       <select id="fx-status" onchange="Views._filterExp()"><option value="">All statuses</option>${Object.keys(
         PILL,
       )
@@ -3835,16 +3839,22 @@ Views.expenses = async function () {
   if (can.create())
     $("#topActions").innerHTML =
       `<button class="btn btn-primary" onclick="ExpenseForm.open()">+ New Expense</button>`;
-  Views._allExp = await api("GET", "/expenses");
+  Views._allExp = await api("GET", "/expenses?includeSuperseded=1");
   Views._filterExp();
 };
 
 Views._filterExp = function () {
   let rows = Views._allExp || [];
+  const rejection = $("#fx-rejection").value;
   const q = ($("#fx-q").value || "").toLowerCase(),
     st = $("#fx-status").value,
     c = $("#fx-cat").value,
     p = $("#fx-prj").value;
+  if (rejection === "active") rows = rows.filter((e) => !(e.status === "Rejected" && e.rejection_type === "correction" && e.replacement_voucher_no));
+  if (rejection === "contested") rows = rows.filter((e) => e.status === "Rejected" && e.rejection_type === "contested");
+  if (rejection === "awaiting") rows = rows.filter((e) => e.status === "Rejected" && e.rejection_type === "correction" && !e.replacement_voucher_no);
+  if (rejection === "unclassified") rows = rows.filter((e) => e.status === "Rejected" && !e.rejection_type);
+  if (rejection === "superseded") rows = rows.filter((e) => e.status === "Rejected" && e.rejection_type === "correction" && !!e.replacement_voucher_no);
   if (q)
     rows = rows.filter(
       (e) =>
@@ -4412,6 +4422,10 @@ const ExpenseForm = {
     const cats = S.categories,
       prj = S.projects,
       loc = S.locations;
+    const replacementCandidates = await api("GET", "/expenses?awaitingReplacement=1");
+    const replacementField = replacementCandidates.length
+      ? `<div class="field full"><label>Replacement for (optional)</label><select id="ef-replaces" onchange="ExpenseForm.selectReplacementProject()"><option value="">Not a replacement</option>${replacementCandidates.map((e) => `<option value="${esc(e.id)}" data-project="${esc(e.project_id)}">${esc(e.voucher_no)} · ${esc(e.details || "")} · ${money(e.amount)}</option>`).join("")}</select><small>Selecting an old voucher automatically switches the project to match it.</small></div>`
+      : "";
     const opt = (arr, lab) =>
       arr
         .map((x) => `<option value="${x.id}">${esc(lab(x))}</option>`)
@@ -4430,10 +4444,11 @@ const ExpenseForm = {
         </div>
         <div class="field full"><label>Expense Details *</label><textarea id="ef-det" rows="2" placeholder="e.g. Diesel for Scorpio BR01PJ8719"></textarea></div>
         <div class="frow three">
-          <div class="field"><label>Project *</label><select id="ef-prj">${opt(prj, (x) => x.code + " · " + x.name)}</select></div>
+          <div class="field"><label>Project *</label><select id="ef-prj" onchange="ExpenseForm.filterReplacementOptions()">${opt(prj, (x) => x.code + " · " + x.name)}</select></div>
           <div class="field"><label>Location *</label><input id="ef-loc" list="ef-loc-list" required placeholder="Type or pick a location" autocomplete="off"><datalist id="ef-loc-list">${loc.map((x) => `<option value="${esc(x.name)}"></option>`).join("")}</datalist></div>
           <div class="field"><label>Done by</label><input id="ef-by" value="${esc(S.user.name)}"></div>
         </div>
+        ${replacementField}
         <div class="frow">
           <div class="field"><label>Bill Received? *</label><select id="ef-billrec" onchange="ExpenseForm.updateAmountMode()"><option>No</option><option>Yes</option><option>Yes with GST</option></select></div>
           <div class="field"><label>Bill No./UPI UTR No. *</label><input id="ef-billno" required placeholder="Enter bill number/UPI UTR number"></div>
@@ -4454,6 +4469,7 @@ const ExpenseForm = {
 
     this._gstMode = false;
     this._nonGstAmount = "";
+    this.filterReplacementOptions();
     this.updateAmountMode();
 
     if (existingDraft && !this._startedNew) {
@@ -4493,6 +4509,20 @@ const ExpenseForm = {
         "err",
       );
     }
+  },
+
+  filterReplacementOptions() {
+    const projectId = $("#ef-prj")?.value;
+    const select = $("#ef-replaces");
+    if (!select) return;
+    if (select.selectedOptions[0]?.dataset.project && select.selectedOptions[0].dataset.project !== projectId)
+      select.value = "";
+  },
+
+  selectReplacementProject() {
+    const projectId = $("#ef-replaces")?.selectedOptions[0]?.dataset.project;
+    if (projectId) $("#ef-prj").value = projectId;
+    this.filterReplacementOptions();
   },
 
   removeFile(index) {
@@ -4595,6 +4625,7 @@ const ExpenseForm = {
     };
     for (const k in map) fd.append(k, $("#" + map[k]).value);
     fd.append("asDraft", asDraft ? "true" : "false");
+    if (!asDraft && $("#ef-replaces")?.value) fd.append("replacesExpenseId", $("#ef-replaces").value);
     if (confirmDuplicate) fd.append("confirmDuplicate", "true");
     const files = this.files;
     for (const f of files) fd.append("photos", f);
@@ -4824,6 +4855,8 @@ const Detail = {
         `<button class="btn btn-ghost btn-sm" style="color:var(--red)" onclick="Detail.reject('${e.id}')">✕ Reject</button>`,
       );
     }
+    if (admin && s === "Rejected")
+      a.push(`<button class="btn btn-ghost btn-sm" onclick="Detail.reclassify('${e.id}','${esc(e.rejection_type || "unclassified")}')">Change rejection tag</button>`);
     if (
       r === "site" &&
       e.created_by === S.user.id &&
@@ -4836,12 +4869,12 @@ const Detail = {
   },
   async advance(id, step, reason) {
     try {
-      await api(
+      const result = await api(
         "POST",
         `/expenses/${id}/advance/${step}`,
         reason ? { reason } : undefined,
       );
-      toast("Updated", "ok");
+      toast(result.autoApproved ? "Reviewed and approved" : "Updated", "ok");
       Modal.close();
       await buildNav();
       go(S.page);
@@ -4858,18 +4891,40 @@ const Detail = {
   },
   reject(id) {
     Modal.open(
-      `<div class="modal-head"><h3>Reject Expense</h3><button class="x" onclick="Detail.open('${id}')">×</button></div><div class="modal-body"><div class="field full"><label>Reason *</label><textarea id="rj" rows="3"></textarea></div></div><div class="modal-foot"><button class="btn btn-ghost" onclick="Detail.open('${id}')">Back</button><button class="btn btn-primary" style="background:var(--red)" onclick="Detail.doReject('${id}')">Reject</button></div>`,
+      `<div class="modal-head"><h3>Reject Expense</h3><button class="x" onclick="Detail.open('${id}')">×</button></div><div class="modal-body"><div class="field full"><label>What happens to this voucher? *</label><select id="rj-type"><option value="">Choose an outcome</option><option value="correction">It needs correction and a replacement voucher will be submitted</option><option value="contested">The expense is in contention and is rejected</option></select></div><div class="field full" style="margin-top:14px"><label>Reason *</label><textarea id="rj" rows="3" placeholder="Explain what needs correction or why the expense is in contention"></textarea></div></div><div class="modal-foot"><button class="btn btn-ghost" onclick="Detail.open('${id}')">Back</button><button class="btn btn-primary" style="background:var(--red)" onclick="Detail.doReject('${id}')">Reject</button></div>`,
     );
   },
   async doReject(id) {
     const reason = $("#rj").value.trim();
+    const rejectionType = $("#rj-type").value;
+    if (!rejectionType) {
+      toast("Choose what happens to this voucher", "err");
+      return;
+    }
     if (!reason) {
       toast("Reason required", "err");
       return;
     }
     try {
-      await api("POST", `/expenses/${id}/reject`, { reason });
+      await api("POST", `/expenses/${id}/reject`, { reason, rejectionType });
       toast("Rejected", "ok");
+      Modal.close();
+      await buildNav();
+      go(S.page);
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  },
+  reclassify(id, currentType) {
+    Modal.open(`<div class="modal-head"><h3>Change rejection tag</h3><button class="x" onclick="Detail.open('${id}')">×</button></div><div class="modal-body"><div class="field full"><label>Classification *</label><select id="rc-type"><option value="unclassified" ${currentType === "unclassified" ? "selected" : ""}>Needs classification</option><option value="correction" ${currentType === "correction" ? "selected" : ""}>Correction and replacement expected</option><option value="contested" ${currentType === "contested" ? "selected" : ""}>In contention</option></select></div><div class="field full" style="margin-top:14px"><label>Why is this tag changing? *</label><textarea id="rc-reason" rows="3"></textarea></div></div><div class="modal-foot"><button class="btn btn-ghost" onclick="Detail.open('${id}')">Back</button><button class="btn btn-primary" onclick="Detail.saveReclassification('${id}')">Save tag</button></div>`);
+  },
+  async saveReclassification(id) {
+    const rejectionType = $("#rc-type").value;
+    const reason = $("#rc-reason").value.trim();
+    if (!reason) return toast("Enter why the classification is changing", "err");
+    try {
+      await api("PATCH", `/expenses/${id}/rejection-classification`, { rejectionType, reason });
+      toast("Rejection tag updated", "ok");
       Modal.close();
       await buildNav();
       go(S.page);
