@@ -271,6 +271,10 @@ CREATE INDEX IF NOT EXISTS idx_admin_personal_project
   ON admin_personal_expenses(project_id, settled_at);
 ALTER TABLE admin_personal_expenses
   ADD COLUMN IF NOT EXISTS reimbursed_amount BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE expenses ADD COLUMN IF NOT EXISTS rejection_type TEXT;
+ALTER TABLE expenses ADD COLUMN IF NOT EXISTS replaces_expense_id TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_exp_replacement_source
+  ON expenses(replaces_expense_id) WHERE replaces_expense_id IS NOT NULL;
 UPDATE admin_personal_expenses ape
 SET reimbursed_amount = e.amount
 FROM expenses e
