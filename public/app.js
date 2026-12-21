@@ -5045,6 +5045,12 @@ const FundsAdmin = {
       f.targetProjectName;
     if (f._releaseSummary) return `→ ${f.targetProjectName || "Project"} site + personal`;
     if (f._releasePart) return `↳ ${f._releasePart}`;
+    if (
+      f.projectCode === "ADMIN-FUND" &&
+      f.kind === "injection" &&
+      /^Site Initiation Fund/.test(f.note || "")
+    )
+      return "Site Initiation Fund";
     if (f.requestNo) return `Fund Request ${f.requestNo} released`;
     if (adminRelease)
       return Number(f.personalAmount || 0) > 0
