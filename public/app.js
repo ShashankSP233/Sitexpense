@@ -607,9 +607,12 @@ Views.dashboard = async function () {
           .startsWith("APR"),
     )
     .reduce((s, r) => s + (+r.total || 0), 0);
-  const totalPaid = fundRequests
+  const paidViaRequests = fundRequests
     .filter((r) => r.status === "Completed")
     .reduce((s, r) => s + (+r.total || 0), 0);
+  // Direct transfers to the Admin wallet (Site Initiation Fund) count as paid too.
+  const directToAdmin = +fundsData.directToAdmin || 0;
+  const totalPaid = paidViaRequests + directToAdmin;
   // P5/18 — "In Review" reflects only vouchers that currently have an active (open) query
   const inReview = ex.filter((e) => e.status === "Query").length;
   // P3/16 — dashboard lists only not-yet-approved vouchers, with queried ones pinned on top
@@ -642,7 +645,7 @@ Views.dashboard = async function () {
     <div class="grid stat-row" style="margin-bottom:20px">
       <div class="stat accent"><div class="lab">Total Expenses</div><div class="val">${money(total)}</div><div class="sub2">${spendable.length} active vouchers</div></div>
       <div class="stat green"><div class="lab">${role === "accounts" ? "Total Approved" : "Funds Received"}</div><div class="val">${money(role === "accounts" ? totalApproved : given)}</div><div class="sub2">${role === "accounts" ? "printed or completed" : recvLbl}</div></div>
-      ${role === "accounts" ? `<div class="stat accent"><div class="lab">Total Paid</div><div class="val">${money(totalPaid)}</div><div class="sub2">completed fund requests</div></div>` : ""}
+      ${role === "accounts" ? `<div class="stat accent"><div class="lab">Total Paid</div><div class="val">${money(totalPaid)}</div><div class="sub2">${directToAdmin ? `${money(paidViaRequests)} fund requests + ${money(directToAdmin)} direct to Admin` : "completed fund requests"}</div></div>` : ""}
       <div class="stat blue"><div class="lab">Balance In Hand</div><div class="val" style="color:${balance >= 0 ? "var(--green)" : "var(--red)"}">${money(balance)}</div><div class="sub2">${balSub}</div></div>
       ${role !== "accounts" ? `<div class="stat amber"><div class="lab">In Review</div><div class="val">${inReview}</div><div class="sub2">active queries</div></div>` : ""}
     </div>

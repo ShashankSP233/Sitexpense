@@ -1747,11 +1747,25 @@ router.get("/funds", async (req, res) => {
       balance: toRupees(receivedRow.v) - toRupees(releasedRow.v),
     };
   }
+  // Money Accounts sent straight to the Admin wallet, outside a fund request
+  // (recorded as an ADMIN-FUND injection noted "Site Initiation Fund ...").
+  // Counted in the Accounts dashboard's Total Paid alongside completed requests.
+  const directToAdminRow = await db
+    .prepare(
+      `SELECT COALESCE(SUM(f.amount), 0) v
+       FROM funds f
+       JOIN projects p ON p.id = f.project_id
+       WHERE p.code = 'ADMIN-FUND'
+         AND f.kind = 'injection'
+         AND f.note LIKE 'Site Initiation Fund%'`,
+    )
+    .get();
   res.json({
     role,
     totals,
     balances,
     funds: decoRows,
+    directToAdmin: toRupees(directToAdminRow.v),
     adminFund: role === "admin" ? adminFund : null,
     personalDueByProject,
     adminPersonalExpenses,
